@@ -271,6 +271,77 @@ class RoiMeasurer:
             print(f"WARNING: Unsupported ROI type {roi.roitype} for ROI {roi.name} - skipping")
         
         return mask
+    def measurement_plan(self, rois, shape):
+        """Lay every ROI's pixel indices end to end, with the segment bounds.
+
+        Measured ROI by ROI, a frame costs one gather and three NumPy
+        reductions PER ROI, and an ROI is only a few dozen pixels, so the
+        per-call overhead dwarfs the arithmetic. Concatenated, a whole frame
+        is one gather plus three segmented reductions however many ROIs
+        there are.
+
+        Returns (order, counts, filled, starts, sizes, empty): the
+        concatenated indices, every ROI's pixel count, which ROIs have any
+        pixels at all (reduceat has no answer for an empty segment, so those
+        sit out the reductions), the start of each non-empty segment within
+        order, those segments' lengths, and the positions to write zeros to.
+        """
+        order, counts = [], []
+        for roi in rois:
+            indices = np.flatnonzero(self.roi_to_mask(roi, shape))
+            order.append(indices)
+            counts.append(indices.size)
+
+        counts = np.asarray(counts, dtype=np.int64)
+        filled = counts > 0
+        order = np.concatenate(order).astype(np.intp) if order else np.zeros(0, dtype=np.intp)
+        sizes = counts[filled]
+        starts = (np.concatenate(([0], np.cumsum(sizes)[:-1])).astype(np.intp)
+                  if sizes.size else sizes.astype(np.intp))
+        return order, counts, filled, starts, sizes, np.flatnonzero(~filled).tolist()
+
+    # How close to a .0005 boundary a value has to be to need exact rounding.
+    # The error in value * 1000 is at most about |value| * 1e-9 even for pixel
+    # values in the millions, so this is a margin of several thousand times.
+    ROUND_GUARD = 1e-4
+
+    @classmethod
+    def round3(cls, values):
+        """Round an array to 3 decimals exactly as Python's round() would.
+
+        np.round scales by 1000 and rounds that, so a value sitting on a
+        .0005 boundary - 132.1125, say - can scale to ...4999 and go the wrong
+        way. round() is correctly rounded but costs a call per value, which at
+        600 ROIs a frame was most of the runtime. So round the array at once
+        and redo only the few values near a boundary.
+        """
+        scaled = values * 1000.0
+        out = np.round(values, 3).tolist()
+        for i in np.flatnonzero(np.abs(scaled - np.floor(scaled) - 0.5) < cls.ROUND_GUARD):
+            out[i] = round(float(values[i]), 3)
+        return out
+
+    def measure_frame(self, flat_frame, plan):
+        """Area, mean, min and max of every ROI in one frame."""
+        order, counts, filled, starts, sizes, empty = plan
+        means = np.zeros(counts.size)
+        mins = np.zeros(counts.size)
+        maxs = np.zeros(counts.size)
+
+        if starts.size:
+            values = flat_frame[order].astype(float)
+            means[filled] = np.add.reduceat(values, starts) / sizes
+            mins[filled] = np.minimum.reduceat(values, starts)
+            maxs[filled] = np.maximum.reduceat(values, starts)
+
+        means = self.round3(means)
+        mins = self.round3(mins)
+        maxs = self.round3(maxs)
+        for pos in empty:  # a pixel-less ROI measures as a plain 0, not 0.0
+            means[pos] = mins[pos] = maxs[pos] = 0
+
+        return counts.tolist(), means, mins, maxs
+
     def run(self):
         print(f"Measuring ROIs from {self.roi_zip}")
         
@@ -295,33 +366,21 @@ class RoiMeasurer:
                 ])
             results.append(header)
             print(f"Processing {n_frames} frames...")
-            # Masks depend on ROI geometry and frame shape, not pixel values.
-            # Cache flattened indices and areas for each distinct frame shape.
+            # Masks depend on ROI geometry and frame shape, not pixel values,
+            # so each distinct frame shape is planned once and reused.
             roi_cache = {}
             for frame_idx, page in enumerate(tif.pages):
                 frame = page.asarray()
                 if frame.shape not in roi_cache:
-                    selections = []
-                    for roi in rois:
-                        mask = self.roi_to_mask(roi, frame.shape)
-                        indices = np.flatnonzero(mask)
-                        selections.append((indices, len(indices)))
-                    roi_cache[frame.shape] = selections
-                flat_frame = frame.ravel()
+                    roi_cache[frame.shape] = self.measurement_plan(rois, frame.shape)
+
+                areas, means, mins, maxs = self.measure_frame(frame.ravel(),
+                                                              roi_cache[frame.shape])
+
                 row = [frame_idx + 1] # 1-indexed like ImageJ
-                for indices, area in roi_cache[frame.shape]:
-                    pixels = flat_frame[indices].astype(float)
-                
-                    if len(pixels) == 0:
-                        row.extend([0, 0, 0, 0])
-                        continue
-
-                    mean = round(float(np.mean(pixels)), 3)
-                    min_val = round(float(np.min(pixels)), 3)
-                    max_val = round(float(np.max(pixels)), 3)
-
+                for area, mean, min_val, max_val in zip(areas, means, mins, maxs):
                     row.extend([area, mean, min_val, max_val])
-                
+
                 results.append(row)
                 
                 # progress update every 100 frames
