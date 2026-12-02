@@ -5,7 +5,7 @@ Run it pointing at a ROOT directory that contains one or more working folders:
 
     ROOT/
         <WorkFolder A>/
-            <YYYY_MM_DD>[_M#]_Field..._CALCULATIONS_auto_<suffix>/
+            <YYYY_MM_DD>[_M#]_..._CALCULATIONS_auto_<suffix>/
                 outputs_.../
                     _Ampl_A&C_rows-roi_cols-epoch_<suffix>_auto_.csv
                     _Ampl_C_rows-roi_cols-epoch_<suffix>_auto_.csv
@@ -93,10 +93,13 @@ folders and two of them may share a date.
 
 Folders without the expected structure are ignored.
 
-The "instance" identifier is everything before "_Field" in a calculation
-folder's name, i.e. the date plus an optional _M1 / _M2 suffix. Several folders
-can share the same instance AND suffix (e.g. two _Field acquisitions on the
-same date); their ROIs are pooled together for that day and condition.
+The "instance" identifier is the date plus an optional _M1 / _M2 suffix at
+the start of a calculation folder's name. Whatever the pipeline put between
+that and "_CALCULATIONS_auto_" is the movie's own name; it is carried along as
+the acquisition's tag but never parsed, so it does not have to contain
+"Field" or anything else in particular. Several folders can share the same
+instance AND suffix (e.g. two acquisitions on the same date); their ROIs are
+pooled together for that day and condition.
 
 For every output folder, rows (ROIs) whose TRUE-rate in Bin_C is below THRESHOLD
 are dropped from the Ampl / AUC matrices before anything is computed.
@@ -105,7 +108,7 @@ When several conditions are present, that ROI filter is taken from the control
 condition (BINARIZATION_SOURCE) and applied unchanged to all the others, so
 Control and Application report the same ROIs and ROI selection cannot be
 biased by the drug response. Folders are paired with their control by
-acquisition (same day, same _Field folder), since the ROI indices only line up
+acquisition (same day, same movie folder), since the ROI indices only line up
 within one movie. A folder with no control counterpart, or one whose ROI count
 disagrees with it, falls back to its own filter and says so.
 
@@ -186,13 +189,15 @@ SNR_C_FILE  = "_SNR_C_rows-roi_cols-epoch_*.csv"
 
 CALC_SUFFIX = "_CALCULATIONS_auto_"
 
-# A valid calculation folder: date (+ optional _M#), then _Field ..., then
-# CALCULATIONS_auto_, then the trigger label. Group 1 is the instance (day),
-# group 2 the label -- empty for an unlabelled trigger, "_Control" etc.
-# otherwise. The leading .* is greedy on purpose so the LAST occurrence of
-# CALC_SUFFIX is the separator.
+# A valid calculation folder: date (+ optional _M#), then the movie's name,
+# then CALCULATIONS_auto_, then the trigger label. Group 1 is the instance
+# (day), group 2 the label -- empty for an unlabelled trigger, "_Control" etc.
+# otherwise. The movie part is matched as anything at all: it needs no "Field"
+# or any other fixed word, and a folder named straight from the date with no
+# movie part is accepted too. That .* is greedy on purpose so the LAST
+# occurrence of CALC_SUFFIX is the separator.
 DIR_RE = re.compile(
-    r"^(\d{4}_\d{2}_\d{2}(?:_M\d+)?)_Field.*" + re.escape(CALC_SUFFIX) + r"(.*)$"
+    r"^(\d{4}_\d{2}_\d{2}(?:_M\d+)?)(?:_.*)?" + re.escape(CALC_SUFFIX) + r"(.*)$"
 )
 
 # What the measured quantities are called on an axis. The bar plots use them
@@ -404,7 +409,7 @@ def find_outputs_dir(calc_dir: Path):
 
 
 def source_token(calc_dir_name: str, instance: str, suffix: str) -> str:
-    """Short, traceable tag for an acquisition folder (e.g. 'Field_1_0001...')."""
+    """Short, traceable tag for an acquisition folder (its movie's name)."""
     token = calc_dir_name
     tail = CALC_SUFFIX + suffix
     if token.endswith(tail):
@@ -878,8 +883,10 @@ def pair_png(groups, metrics, png_path: Path, title: str = "") -> bool:
     for i, (metric, arrays) in enumerate(present):
         color = HIST_PAIR_COLORS[i % len(HIST_PAIR_COLORS)]
         fill = (*matplotlib.colors.to_rgba(color)[:3], HIST_PAIR_ALPHA)
+        # color=, not facecolor=: hist() turns a sequence kwarg into a list of
+        # per-patch values, so an RGBA tuple arrives as four separate colours
         counts, _ = ax.hist(np.concatenate(arrays), bins=edges,
-                            histtype="stepfilled", facecolor=fill,
+                            histtype="stepfilled", color=fill,
                             edgecolor="none", linewidth=0.0)[:2]
         all_counts.extend(counts)
         n_days = max(n_days, len(arrays))
