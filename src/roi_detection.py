@@ -295,18 +295,27 @@ class RoiMeasurer:
                 ])
             results.append(header)
             print(f"Processing {n_frames} frames...")
+            # Masks depend on ROI geometry and frame shape, not pixel values.
+            # Cache flattened indices and areas for each distinct frame shape.
+            roi_cache = {}
             for frame_idx, page in enumerate(tif.pages):
                 frame = page.asarray()
+                if frame.shape not in roi_cache:
+                    selections = []
+                    for roi in rois:
+                        mask = self.roi_to_mask(roi, frame.shape)
+                        indices = np.flatnonzero(mask)
+                        selections.append((indices, len(indices)))
+                    roi_cache[frame.shape] = selections
+                flat_frame = frame.ravel()
                 row = [frame_idx + 1] # 1-indexed like ImageJ
-                for roi in rois:
-                    mask = self.roi_to_mask(roi, frame.shape)
-                    pixels = frame[mask].astype(float)
+                for indices, area in roi_cache[frame.shape]:
+                    pixels = flat_frame[indices].astype(float)
                 
                     if len(pixels) == 0:
                         row.extend([0, 0, 0, 0])
                         continue
 
-                    area = np.sum(mask)
                     mean = round(float(np.mean(pixels)), 3)
                     min_val = round(float(np.min(pixels)), 3)
                     max_val = round(float(np.max(pixels)), 3)
